@@ -1,0 +1,174 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Creates an Auto Scaling Group across 3 subnets with target tracking at 50% CPU
+  and SNS notifications. Defaults to Desired=2, Min=2, Max=5 as observed in the
+  provided project notes.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC where the Auto Scaling Group will run.
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Select three subnets (e.g., ap-south-1a, ap-south-1b, ap-south-1c).
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Optional EC2 KeyPair for SSH access.
+    Default: ""
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t3.small
+      - t3.medium
+      - t2.micro
+      - t2.small
+      - t2.medium
+    Description: EC2 instance type for the ASG instances.
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: Desired number of instances.
+  MinSize:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: Minimum number of instances.
+  MaxSize:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: Maximum number of instances.
+  CpuTarget:
+    Type: Number
+    Default: 70
+    Description: Target average CPU utilization percentage for scaling.
+  NotificationEmail:
+    Type: String
+    Description: Email address to subscribe to the SNS topic for ASG notifications.
+
+  AmiParameter:
+    Type: "AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>"
+    Default: "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-x86_64"
+    Description: AMI SSM parameter for the latest Amazon Linux 2023 image.
+
+Conditions:
+  HasKeyName: !Not [!Equals [!Ref KeyName, ""]]
+
+Resources:
+  AsgNotificationsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-asg-events"
+
+  AsgNotificationsSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+      TopicArn: !Ref AsgNotificationsTopic
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref InstanceRole
+      Path: /
+
+  InstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow SSH and HTTP from anywhere (tighten in production)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref AmiParameter
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref InstanceSecurityGroup
+        KeyName: !If [HasKeyName, !Ref KeyName, !Ref "AWS::NoValue"]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            dnf -y update
+            dnf -y install httpd
+            systemctl enable httpd
+            echo "<h1>${AWS::StackName} - Auto Scaling Group instance</h1>" > /var/www/html/index.html
+            systemctl start httpd
+
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      VPCZoneIdentifier: !Ref SubnetIds
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref DesiredCapacity
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 300
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      NotificationConfigurations:
+        - TopicARN: !Ref AsgNotificationsTopic
+          NotificationTypes:
+            - autoscaling:EC2_INSTANCE_LAUNCH
+            - autoscaling:EC2_INSTANCE_LAUNCH_ERROR
+            - autoscaling:EC2_INSTANCE_TERMINATE
+            - autoscaling:EC2_INSTANCE_TERMINATE_ERROR
+            - autoscaling:TEST_NOTIFICATION
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-asg-instance"
+          PropagateAtLaunch: true
+
+  CpuTargetTrackingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: !Ref CpuTarget
+        DisableScaleIn: false
+
+Outputs:
+  AsgName:
+    Description: Name of the created Auto Scaling Group.
+    Value: !Ref AutoScalingGroup
+  SnsTopicArn:
+    Description: SNS topic ARN for ASG notifications.
+    Value: !Ref AsgNotificationsTopic
+  LaunchTemplateId:
+    Description: Launch template ID used by the Auto Scaling Group.
+    Value: !Ref LaunchTemplate
